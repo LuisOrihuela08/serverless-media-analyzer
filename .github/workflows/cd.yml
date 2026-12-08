@@ -1,0 +1,196 @@
+name: CD (Deploy / Destroy)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Acción a ejecutar en AWS"
+        type: choice
+        required: true
+        default: "deploy"
+        options:
+          - deploy
+          - destroy
+      environment:
+        description: "Entorno objetivo"
+        type: choice
+        required: true
+        default: "dev"
+        options:
+          - dev
+          - staging
+          - prod
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cd-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TF_DIR: infra/terraform
+
+jobs:
+  cd:
+    name: "${{ inputs.action }} (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        run: |
+          if [ -z "${{ secrets.AWS_ROLE_ARN }}" ]; then
+            echo "::error::Missing repository secret AWS_ROLE_ARN"
+            exit 1
+          fi
+          if [ -z "${{ secrets.TF_STATE_BUCKET }}" ]; then
+            echo "::error::Missing repository secret TF_STATE_BUCKET"
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Terraform Init (remote S3 state)
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=serverless-media-analyzer/${{ inputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # ------------------------------------------------------------------- #
+      # DEPLOY
+      # ------------------------------------------------------------------- #
+      - name: Terraform Apply
+        if: inputs.action == 'deploy'
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform apply -auto-approve -input=false \
+            -var="environment=${{ inputs.environment }}" \
+            -var="aws_region=${{ env.AWS_REGION }}"
+
+      - name: Export Terraform outputs
+        if: inputs.action == 'deploy'
+        id: tf
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          {
+            echo "api_url=$(terraform output -raw api_url)"
+            echo "cognito_user_pool_id=$(terraform output -raw cognito_user_pool_id)"
+            echo "cognito_user_pool_client_id=$(terraform output -raw cognito_user_pool_client_id)"
+            echo "amplify_app_id=$(terraform output -raw amplify_app_id)"
+            echo "amplify_branch_name=$(terraform output -raw amplify_branch_name)"
+            echo "frontend_url=$(terraform output -raw frontend_url)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        if: inputs.action == 'deploy'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Frontend with Terraform outputs
+        if: inputs.action == 'deploy'
+        working-directory: frontend
+        env:
+          VITE_API_URL: ${{ steps.tf.outputs.api_url }}
+          VITE_COGNITO_USER_POOL_ID: ${{ steps.tf.outputs.cognito_user_pool_id }}
+          VITE_COGNITO_CLIENT_ID: ${{ steps.tf.outputs.cognito_user_pool_client_id }}
+          VITE_AWS_REGION: ${{ env.AWS_REGION }}
+        run: |
+          npm ci
+          npm run build
+          (cd dist && zip -qr ../dist.zip .)
+
+      - name: Deploy Frontend to AWS Amplify Hosting
+        if: inputs.action == 'deploy'
+        working-directory: frontend
+        env:
+          AMPLIFY_APP_ID: ${{ steps.tf.outputs.amplify_app_id }}
+          AMPLIFY_BRANCH: ${{ steps.tf.outputs.amplify_branch_name }}
+        run: |
+          DEPLOYMENT_JSON=$(aws amplify create-deployment \
+            --app-id "$AMPLIFY_APP_ID" \
+            --branch-name "$AMPLIFY_BRANCH" \
+            --output json)
+
+          JOB_ID=$(echo "$DEPLOYMENT_JSON" | jq -r '.jobId')
+          ZIP_UPLOAD_URL=$(echo "$DEPLOYMENT_JSON" | jq -r '.zipUploadUrl')
+
+          curl --fail-with-body -sS -X PUT -T dist.zip "$ZIP_UPLOAD_URL"
+
+          aws amplify start-deployment \
+            --app-id "$AMPLIFY_APP_ID" \
+            --branch-name "$AMPLIFY_BRANCH" \
+            --job-id "$JOB_ID" > /dev/null
+
+          for i in $(seq 1 30); do
+            STATUS=$(aws amplify get-job \
+              --app-id "$AMPLIFY_APP_ID" \
+              --branch-name "$AMPLIFY_BRANCH" \
+              --job-id "$JOB_ID" \
+              --query 'job.summary.status' \
+              --output text)
+            echo "Amplify deployment job $JOB_ID status: $STATUS"
+            if [ "$STATUS" = "SUCCEED" ]; then
+              exit 0
+            fi
+            if [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "CANCELLED" ]; then
+              echo "::error::Amplify deployment ended with status $STATUS"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for Amplify deployment"
+          exit 1
+
+      - name: Deployment Summary
+        if: inputs.action == 'deploy'
+        run: |
+          {
+            echo "## Despliegue completado (${{ inputs.environment }})"
+            echo ""
+            echo "- **Frontend (Amplify):** ${{ steps.tf.outputs.frontend_url }}"
+            echo "- **API Gateway:** \`${{ steps.tf.outputs.api_url }}\`"
+            echo "- **Cognito User Pool ID:** \`${{ steps.tf.outputs.cognito_user_pool_id }}\`"
+            echo "- **Cognito Client ID:** \`${{ steps.tf.outputs.cognito_user_pool_client_id }}\`"
+            echo "- **Región AWS:** \`${{ env.AWS_REGION }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------- #
+      # DESTROY
+      # ------------------------------------------------------------------- #
+      - name: Terraform Destroy
+        if: inputs.action == 'destroy'
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform destroy -auto-approve -input=false \
+            -var="environment=${{ inputs.environment }}" \
+            -var="aws_region=${{ env.AWS_REGION }}"
+
+      - name: Destroy Summary
+        if: inputs.action == 'destroy'
+        run: |
+          {
+            echo "## Infraestructura destruida (${{ inputs.environment }})"
+            echo ""
+            echo "Todos los recursos del entorno \`${{ inputs.environment }}\` en \`${{ env.AWS_REGION }}\` fueron eliminados por Terraform."
+          } >> "$GITHUB_STEP_SUMMARY"
