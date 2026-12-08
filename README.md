@@ -188,8 +188,7 @@ El proyecto usa un único pipeline [`.github/workflows/cd.yml`](.github/workflow
 - **`environment`**: `dev` | `staging` | `prod`
 
 ### Prerrequisitos en AWS (una sola vez)
-1. **Bucket S3 para estado remoto de Terraform** (con versionado y cifrado habilitados). No se requiere tabla DynamoDB para locks porque se usa `use_lockfile = true` de Terraform `>= 1.10`.
-2. **Proveedor OIDC de GitHub en IAM** (`https://token.actions.githubusercontent.com`, audiencia `sts.amazonaws.com`) y un **Rol de IAM** con política de confianza acotada a este repositorio:
+1. **Proveedor OIDC de GitHub en IAM** (`https://token.actions.githubusercontent.com`, audiencia `sts.amazonaws.com`) y un **Rol de IAM** con política de confianza acotada a este repositorio:
    ```json
    {
      "Version": "2012-10-17",
@@ -212,9 +211,9 @@ El proyecto usa un único pipeline [`.github/workflows/cd.yml`](.github/workflow
      ]
    }
    ```
-3. **Secrets y Variables en GitHub** (`Settings → Secrets and variables → Actions`):
-   - **Secret** `AWS_ROLE_ARN`: ARN del rol IAM OIDC.
-   - **Secret** `TF_STATE_BUCKET`: Nombre del bucket S3 del estado remoto.
+2. **Secrets y Variables en GitHub** (`Settings → Secrets and variables → Actions`):
+   - **Secret** `AWS_ROLE_ARN`: ARN del rol IAM OIDC *(único secreto obligatorio)*.
+   - **Secret** `TF_STATE_BUCKET` *(opcional)*: si no se define, el workflow crea automáticamente `tf-state-media-analyzer-<ACCOUNT_ID>-<REGION>` con cifrado AES256, versionado y bloqueo de acceso público (sin tabla DynamoDB de locks gracias a `use_lockfile = true`).
    - **Variable** `AWS_REGION` *(opcional)*: Región AWS (por defecto `us-east-1`).
 
 ### Ejecutar Deploy o Destroy

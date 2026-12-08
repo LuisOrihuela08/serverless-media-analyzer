@@ -47,16 +47,53 @@ jobs:
             echo "::error::Missing repository secret AWS_ROLE_ARN"
             exit 1
           fi
-          if [ -z "${{ secrets.TF_STATE_BUCKET }}" ]; then
-            echo "::error::Missing repository secret TF_STATE_BUCKET"
-            exit 1
-          fi
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Bootstrap Terraform state bucket
+        id: state
+        env:
+          CUSTOM_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          STATE_BUCKET="${CUSTOM_STATE_BUCKET:-tf-state-media-analyzer-${ACCOUNT_ID}-${AWS_REGION}}"
+          echo "bucket=${STATE_BUCKET}" >> "$GITHUB_OUTPUT"
+
+          if aws s3api head-bucket --bucket "$STATE_BUCKET" 2>/dev/null; then
+            echo "Using existing Terraform state bucket: $STATE_BUCKET"
+          else
+            if [ "${{ inputs.action }}" = "destroy" ]; then
+              echo "::error::Terraform state bucket '$STATE_BUCKET' does not exist. Nothing to destroy."
+              exit 1
+            fi
+            echo "Creating Terraform state bucket: $STATE_BUCKET"
+            if [ "$AWS_REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$STATE_BUCKET" --region "$AWS_REGION"
+            else
+              aws s3api create-bucket \
+                --bucket "$STATE_BUCKET" \
+                --region "$AWS_REGION" \
+                --create-bucket-configuration "LocationConstraint=$AWS_REGION"
+            fi
+
+            aws s3api put-public-access-block \
+              --bucket "$STATE_BUCKET" \
+              --public-access-block-configuration \
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+
+            aws s3api put-bucket-versioning \
+              --bucket "$STATE_BUCKET" \
+              --versioning-configuration Status=Enabled
+
+            aws s3api put-bucket-encryption \
+              --bucket "$STATE_BUCKET" \
+              --server-side-encryption-configuration \
+                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+          fi
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -68,7 +105,7 @@ jobs:
         working-directory: ${{ env.TF_DIR }}
         run: |
           terraform init -input=false \
-            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="bucket=${{ steps.state.outputs.bucket }}" \
             -backend-config="key=serverless-media-analyzer/${{ inputs.environment }}/terraform.tfstate" \
             -backend-config="region=${{ env.AWS_REGION }}" \
             -backend-config="encrypt=true" \
