@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars and adjust.
+project_name = "media-analyzer"
+environment  = "dev"
+aws_region   = "us-east-1"
+
+extra_cors_origins = ["http://localhost:5173"]
+
+log_retention_days          = 14
+transcribe_language_code    = "es-ES"
+comprehend_language_code    = "es"
+transcripts_expiration_days = 7

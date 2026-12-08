@@ -1,0 +1,8 @@
+# Force LF so Lambda .zip hashes are identical on Windows and CI (Linux).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.mp3 binary
+*.wav binary
+*.zip binary
