@@ -53,9 +53,8 @@ jobs:
             echo "::error::AWS_ROLE_ARN does not match 'arn:aws:iam::<12-digit-account>:role/<role-name>' (check for spaces or wrong ARN type)"
             exit 1
           fi
-          OIDC_JWT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
-          echo "OIDC claims sent by GitHub:"
-          echo "$OIDC_JWT" | cut -d. -f2 | tr '_-' '/+' | awk '{ while (length($0) % 4 != 0) $0 = $0 "="; print }' | base64 -d | jq '{iss, aud, sub}'
+          ACCOUNT_FROM_ARN=$(echo "$ROLE_ARN" | cut -d: -f5)
+          echo "::add-mask::${ACCOUNT_FROM_ARN}"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -69,7 +68,9 @@ jobs:
           CUSTOM_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::${ACCOUNT_ID}"
           STATE_BUCKET="${CUSTOM_STATE_BUCKET:-tf-state-media-analyzer-${ACCOUNT_ID}-${AWS_REGION}}"
+          echo "::add-mask::${STATE_BUCKET}"
           echo "bucket=${STATE_BUCKET}" >> "$GITHUB_OUTPUT"
 
           if aws s3api head-bucket --bucket "$STATE_BUCKET" 2>/dev/null; then
@@ -136,13 +137,25 @@ jobs:
         id: tf
         working-directory: ${{ env.TF_DIR }}
         run: |
+          API_URL=$(terraform output -raw api_url)
+          COGNITO_USER_POOL_ID=$(terraform output -raw cognito_user_pool_id)
+          COGNITO_CLIENT_ID=$(terraform output -raw cognito_user_pool_client_id)
+          AMPLIFY_APP_ID=$(terraform output -raw amplify_app_id)
+          AMPLIFY_BRANCH_NAME=$(terraform output -raw amplify_branch_name)
+          FRONTEND_URL=$(terraform output -raw frontend_url)
+
+          echo "::add-mask::${API_URL}"
+          echo "::add-mask::${COGNITO_USER_POOL_ID}"
+          echo "::add-mask::${COGNITO_CLIENT_ID}"
+          echo "::add-mask::${AMPLIFY_APP_ID}"
+
           {
-            echo "api_url=$(terraform output -raw api_url)"
-            echo "cognito_user_pool_id=$(terraform output -raw cognito_user_pool_id)"
-            echo "cognito_user_pool_client_id=$(terraform output -raw cognito_user_pool_client_id)"
-            echo "amplify_app_id=$(terraform output -raw amplify_app_id)"
-            echo "amplify_branch_name=$(terraform output -raw amplify_branch_name)"
-            echo "frontend_url=$(terraform output -raw frontend_url)"
+            echo "api_url=${API_URL}"
+            echo "cognito_user_pool_id=${COGNITO_USER_POOL_ID}"
+            echo "cognito_user_pool_client_id=${COGNITO_CLIENT_ID}"
+            echo "amplify_app_id=${AMPLIFY_APP_ID}"
+            echo "amplify_branch_name=${AMPLIFY_BRANCH_NAME}"
+            echo "frontend_url=${FRONTEND_URL}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 22
@@ -180,8 +193,9 @@ jobs:
 
           JOB_ID=$(echo "$DEPLOYMENT_JSON" | jq -r '.jobId')
           ZIP_UPLOAD_URL=$(echo "$DEPLOYMENT_JSON" | jq -r '.zipUploadUrl')
+          echo "::add-mask::${ZIP_UPLOAD_URL}"
 
-          curl --fail-with-body -sS -X PUT -T dist.zip "$ZIP_UPLOAD_URL"
+          curl --fail -sS -X PUT -T dist.zip "$ZIP_UPLOAD_URL"
 
           aws amplify start-deployment \
             --app-id "$AMPLIFY_APP_ID" \
@@ -215,9 +229,6 @@ jobs:
             echo "## Despliegue completado (${{ inputs.environment }})"
             echo ""
             echo "- **Frontend (Amplify):** ${{ steps.tf.outputs.frontend_url }}"
-            echo "- **API Gateway:** \`${{ steps.tf.outputs.api_url }}\`"
-            echo "- **Cognito User Pool ID:** \`${{ steps.tf.outputs.cognito_user_pool_id }}\`"
-            echo "- **Cognito Client ID:** \`${{ steps.tf.outputs.cognito_user_pool_client_id }}\`"
             echo "- **Región AWS:** \`${{ env.AWS_REGION }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
